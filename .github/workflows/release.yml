@@ -1,0 +1,173 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Create/update a draft GitHub Release (uncheck to only upload workflow artifacts)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  create-release:
+    if: startsWith(github.ref, 'refs/tags/') || inputs.create_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.create.outputs.result }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create or reuse draft GitHub Release
+        id: create
+        uses: actions/github-script@v7
+        with:
+          result-encoding: string
+          script: |
+            const fs = require('fs');
+            let tag;
+            if (context.ref.startsWith('refs/tags/')) {
+              tag = context.ref.replace('refs/tags/', '');
+            } else {
+              const conf = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+              tag = `v${conf.version}`;
+            }
+
+            const { data: releases } = await github.rest.repos.listReleases({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 50,
+            });
+            const existing = releases.find((r) => r.tag_name === tag);
+            if (existing) {
+              core.info(`Reusing existing release ${existing.id} for tag ${tag}`);
+              return String(existing.id);
+            }
+
+            const body = [
+              `## img-editor ${tag}`,
+              '',
+              '### 安装包说明',
+              '- **macOS (Apple Silicon / M1-M4)**: `*_aarch64.dmg`',
+              '- **macOS (Intel)**: `*_x64.dmg`',
+              '- **Windows (64-bit)**: `*-setup.exe` (NSIS) 或 `*_x64_en-US.msi`',
+              '- **Linux (64-bit)**: `*.AppImage` / `*.deb` / `*.rpm`',
+              '',
+              '### 未签名应用首次打开提示',
+              '- **macOS**: 应用未经过 Apple 开发者签名与公证。若系统提示“已损坏，无法打开”或“无法验证开发者”，请先将应用拖入 `应用程序` 文件夹，再在终端执行：',
+              '  ```bash',
+              '  xattr -cr /Applications/img-editor.app',
+              '  ```',
+              '- **Windows**: 若 SmartScreen 弹出“Windows 已保护你的电脑”，点击 **更多信息** → **仍要运行** 即可。',
+            ].join('\n');
+
+            const { data: created } = await github.rest.repos.createRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: tag,
+              name: `img-editor ${tag}`,
+              body,
+              draft: true,
+              prerelease: tag.includes('-'),
+            });
+            core.info(`Created draft release ${created.id} for tag ${tag}`);
+            return String(created.id);
+
+  build:
+    needs: create-release
+    if: always() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            platform: macos-latest
+            rust_target: aarch64-apple-darwin
+            args: '--target aarch64-apple-darwin'
+            bundle_path: src-tauri/target/aarch64-apple-darwin/release/bundle
+          - name: macos-x64
+            platform: macos-latest
+            rust_target: x86_64-apple-darwin
+            args: '--target x86_64-apple-darwin'
+            bundle_path: src-tauri/target/x86_64-apple-darwin/release/bundle
+          - name: windows-x64
+            platform: windows-latest
+            rust_target: ''
+            args: ''
+            bundle_path: src-tauri/target/release/bundle
+          - name: linux-x64
+            platform: ubuntu-22.04
+            rust_target: ''
+            args: ''
+            bundle_path: src-tauri/target/release/bundle
+
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri app
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          releaseDraft: true
+          args: ${{ matrix.args }}
+
+      - name: Upload workflow artifacts (when release is skipped)
+        if: needs.create-release.outputs.release_id == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: img-editor-${{ matrix.name }}
+          path: |
+            ${{ matrix.bundle_path }}/dmg/*.dmg
+            ${{ matrix.bundle_path }}/msi/*.msi
+            ${{ matrix.bundle_path }}/nsis/*.exe
+            ${{ matrix.bundle_path }}/deb/*.deb
+            ${{ matrix.bundle_path }}/rpm/*.rpm
+            ${{ matrix.bundle_path }}/appimage/*.AppImage
+          if-no-files-found: warn
+          retention-days: 7
